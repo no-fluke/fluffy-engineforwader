@@ -63,6 +63,9 @@ if not all([BOT_TOKEN, API_ID, API_HASH]):
 
 API_ID = int(API_ID)
 
+import telethon
+print("telethon version:", telethon.__version__)
+
 # OWNER_ID: your personal Telegram user ID (integer).
 # Set this as an environment variable on Render.
 # Only the owner can use /adduser, /removeuser, /listusers.
@@ -343,9 +346,10 @@ async def login_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Invalid format. Use +1234567890.")
         return LOGIN_PHONE
     await update.message.reply_text("📩 Sending OTP…")
-    client = TelegramClient(StringSession(), API_ID, API_HASH)
-    await client.connect()
+    client = TelegramClient(StringSession(), API_ID, API_HASH,
+                            connection_retries=5, retry_delay=3, timeout=30)
     try:
+        await client.connect()
         sent = await client.send_code_request(phone)
         LOGIN_STATE[user_id] = {
             "step": "WAITING_CODE",
@@ -362,12 +366,12 @@ async def login_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return LOGIN_OTP
     except PhoneNumberInvalidError:
         await client.disconnect()
-        del LOGIN_STATE[user_id]
+        LOGIN_STATE.pop(user_id, None)
         await update.message.reply_text("❌ Phone number is invalid. Try again.")
         return LOGIN_PHONE
     except Exception as e:
         await client.disconnect()
-        del LOGIN_STATE[user_id]
+        LOGIN_STATE.pop(user_id, None)
         await update.message.reply_text(f"❌ Failed to send OTP: {e}\n\nTry /login again.")
         return ConversationHandler.END
 
@@ -1088,6 +1092,12 @@ def main():
         await listener.start_all_listeners(bot)
 
     async def post_shutdown(application):
+        # Stop Telethon listeners cleanly before the event loop closes
+        for uid in list(listener._registry.keys()):
+            try:
+                await listener.stop_user_listener(uid)
+            except Exception as e:
+                print(f"⚠️  listener stop error for {uid}: {e}")
         ping_task = application.bot_data.get("ping_task")
         if ping_task and not ping_task.done():
             ping_task.cancel()
