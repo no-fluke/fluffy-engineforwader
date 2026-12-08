@@ -46,7 +46,13 @@ async def _build_client(user_id: str) -> TelegramClient | None:
         print(f"  [listener] No session for user {user_id} — skipping")
         return None
 
-    client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+    client = TelegramClient(
+        StringSession(session_str), API_ID, API_HASH,
+        connection_retries=-1,   # retry forever instead of giving up after 5 tries
+        retry_delay=5,
+        auto_reconnect=True,
+        timeout=30,
+    )
     await client.connect()
 
     if not await client.is_user_authorized():
@@ -189,6 +195,37 @@ async def _run_listener(user_id: str, bot):
         print(f"  [listener] user {user_id}: client disconnected")
 
 
+async def _supervised(user_id: str, bot):
+    """
+    Run _run_listener and restart it if it ends or crashes
+    (e.g. after a dropped Telegram connection).
+    Stops only when the listener was stopped on purpose or the user logged out.
+    """
+    delay = 5
+    while True:
+        try:
+            await _run_listener(user_id, bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"  [listener] user {user_id} crashed: {e}")
+
+        # Stopped on purpose (stop/reload removed or replaced our registry entry)?
+        entry = _registry.get(user_id)
+        if entry is None or entry.get("task") is not asyncio.current_task():
+            return
+
+        # Logged out / session revoked?
+        user_doc = await get_user(user_id)
+        if not user_doc.get("session_string"):
+            print(f"  [listener] user {user_id}: no session — not restarting")
+            return
+
+        print(f"  [listener] user {user_id}: restarting in {delay}s")
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 300)
+
+
 # ── Public API ────────────────────────────────────────────────────
 
 async def start_user_listener(user_id: str, bot):
@@ -197,7 +234,7 @@ async def start_user_listener(user_id: str, bot):
         print(f"  [listener] user {user_id}: already running — skipping")
         return
 
-    task = asyncio.create_task(_run_listener(user_id, bot))
+    task = asyncio.create_task(_supervised(user_id, bot))
     _registry[user_id] = {"client": None, "task": task}
 
     def _on_done(t):
